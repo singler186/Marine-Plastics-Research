@@ -1,0 +1,139 @@
+// ---- 1. Load your Taiwan Strait water-only asset ----
+var strait = ee.FeatureCollection('projects/ieo-project-475912/assets/taiwan_strait_water_shp');
+Map.centerObject(strait, 7);
+
+// ---- 2. Cloud mask for Sentinel-2 SR ----
+function maskS2clouds(image) {
+  var qa = image.select('QA60');
+  var cloudBitMask = 1 << 10;
+  var cirrusBitMask = 1 << 11;
+  var mask = qa.bitwiseAnd(cloudBitMask).eq(0)
+      .and(qa.bitwiseAnd(cirrusBitMask).eq(0));
+  return image.updateMask(mask).divide(10000)
+      .copyProperties(image, ['system:time_start']);
+}
+
+// ---- 3. Load Sentinel-2 collection over the strait, full year ----
+var s2 = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+  .filterBounds(strait)
+  .filterDate('2024-01-01', '2024-12-31')
+  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 30))
+  .map(maskS2clouds);
+
+print('Number of images in time series:', s2.size());
+
+// ---- 4. Compute FDI + PI per image, masked to water ----
+function computeIndices(image) {
+  var ndwi = image.normalizedDifference(['B3', 'B8']).rename('NDWI');
+  var waterMask = ndwi.gt(0);
+
+  var nirPrime = image.expression(
+    'RE2 + (SWIR1 - RE2) * ((833 - 665) / (1610 - 665)) * 10', {
+      'RE2': image.select('B6'),
+      'SWIR1': image.select('B11')
+  });
+  var fdi = image.select('B8').subtract(nirPrime).rename('FDI');
+
+  var pi = image.select('B8').divide(
+    image.select('B8').add(image.select('B4'))
+  ).rename('PI');
+
+  return fdi.addBands(pi).updateMask(waterMask)
+    .clip(strait)
+    .copyProperties(image, ['system:time_start']);
+}
+
+var indexCollection = s2.map(computeIndices);
+
+// ---- 5. Flag anomalies per image ----
+var fdiThreshold = 0.01;
+var piThreshold = 0.4;
+
+function flagAnomaly(image) {
+  var fdiFlag = image.select('FDI').gt(fdiThreshold);
+  var piFlag = image.select('PI').gt(piThreshold);
+  return fdiFlag.and(piFlag).rename('anomaly')
+    .copyProperties(image, ['system:time_start']);
+}
+
+var anomalyCollection = indexCollection.map(flagAnomaly);
+
+// ---- 6. Frequency map (0-1 scale) ----
+var anomalyCount = anomalyCollection.sum();
+var validObsCount = indexCollection.select('FDI').reduce(ee.Reducer.count());
+var anomalyFrequency = anomalyCount.divide(validObsCount).rename('frequency');
+
+// ---- 7. Classify into concentration bands ----
+// 0 = No signal, 1 = Low, 2 = Moderate, 3 = High, 4 = Severe
+var classified = ee.Image(0)
+  .where(anomalyFrequency.gt(0.00), 1)   // Low
+  .where(anomalyFrequency.gt(0.10), 2)   // Moderate
+  .where(anomalyFrequency.gt(0.20), 3)   // High
+  .where(anomalyFrequency.gt(0.35), 4)   // Severe
+  .rename('concentration_class')
+  .updateMask(validObsCount.gt(0)); // only show pixels with actual water observations
+
+// ---- 8. Color palette: blue (low) -> yellow -> orange -> red (severe) ----
+var classVis = {
+  min: 0,
+  max: 4,
+  palette: [
+    '00000000', // 0 - No signal (transparent)
+    '2c7bb6',   // 1 - Low (blue)
+    'ffff8c',   // 2 - Moderate (yellow)
+    'fdae61',   // 3 - High (orange)
+    'd7191c'    // 4 - Severe (red)
+  ]
+};
+
+Map.addLayer(classified, classVis, 'Plastic concentration (classified)');
+
+// Also keep the continuous version available as a toggle layer
+var freqVis = {min: 0, max: 0.5, palette: ['000033','0000ff','00ffff','ffff00','ff0000']};
+Map.addLayer(anomalyFrequency, freqVis, 'Continuous frequency (raw)', false);
+
+// ---- 9. Add a legend ----
+var legend = ui.Panel({style: {position: 'bottom-left', padding: '8px 15px'}});
+var legendTitle = ui.Label('Plastic Concentration', {fontWeight: 'bold', fontSize: '14px'});
+legend.add(legendTitle);
+
+var labels = ['Low', 'Moderate', 'High', 'Severe'];
+var colors = ['2c7bb6', 'ffff8c', 'fdae61', 'd7191c'];
+
+for (var i = 0; i < labels.length; i++) {
+  var colorBox = ui.Label('', {
+    backgroundColor: colors[i],
+    padding: '8px',
+    margin: '0 0 4px 0'
+  });
+  var description = ui.Label(labels[i], {margin: '0 0 4px 6px'});
+  legend.add(ui.Panel([colorBox, description], ui.Panel.Layout.Flow('horizontal')));
+}
+Map.add(legend);
+
+// ---- 10. Export the classified concentration map ----
+Export.image.toDrive({
+  image: classified,
+  description: 'TaiwanStrait_PlasticConcentration_Classified_2024',
+  folder: 'GEE_exports',
+  fileNamePrefix: 'strait_plastic_concentration_classified',
+  region: strait.geometry(),
+  scale: 20,
+  crs: 'EPSG:4326',
+  maxPixels: 1e13
+});
+
+// ---- 11. Export zonal stats table (ranked by grid cell) ----
+var grid = strait.geometry().coveringGrid('EPSG:4326', 10000);
+var zonalStats = anomalyFrequency.reduceRegions({
+  collection: grid,
+  reducer: ee.Reducer.mean(),
+  scale: 20
+});
+Export.table.toDrive({
+  collection: zonalStats,
+  description: 'TaiwanStrait_PlasticFrequency_byGridCell',
+  folder: 'GEE_exports',
+  fileNamePrefix: 'strait_plastic_frequency_grid',
+  fileFormat: 'CSV'
+});
