@@ -1,0 +1,82 @@
+// =========================================================================
+// 1. 設定全球觀測視角
+// =========================================================================
+Map.setCenter(0, 0, 2);
+Map.setOptions('SATELLITE');
+
+// 選擇一個歷史上觀測資料非常完整的夏季區間
+var startDate = '2020-07-01';
+var endDate = '2020-08-31';
+
+// =========================================================================
+// 2. 載入 MODIS 集合並壓平成「單張具備完整波段結構的全球地圖」
+// =========================================================================
+var modisCol = ee.ImageCollection('NASA/OCEANDATA/MODIS-Aqua/L3SMI')
+  .filterDate(startDate, endDate);
+
+// 核心結構對齊：拉出平均值並用全局無條件填補 0
+var chlorA = modisCol.select(['chlor_a']).mean().unmask(0);
+var rrs667 = modisCol.select(['Rrs_667']).mean().unmask(0);
+
+// 載入全球陸地遮罩，排除陸地
+var landMask = ee.Image('WWF/HydroSHEDS/03VFDEM').mask().not();
+
+// =========================================================================
+// 3. 使用完全對齊的影像物件進行 MPI（海洋塑料潛勢指數）計算
+// =========================================================================
+var numerator = rrs667.multiply(1000);             
+var denominator = chlorA.add(ee.Image.constant(0.01)); 
+
+var mpi = numerator.divide(denominator)
+  .updateMask(landMask) 
+  .rename('MPI');
+
+// 剔除全圖層填補 0 所產生的極端雜訊與陸地邊緣
+var finalMpi = mpi.updateMask(mpi.gt(0.1).and(mpi.lt(10)));
+
+// =========================================================================
+// 4. 數據視覺化與圖層疊加（保持原有顯示）
+// =========================================================================
+var mpiVis = {
+  min: 0.5,
+  max: 4.5,
+  palette: [
+    '#051e51', '#1f4287', '#278ea5', '#21e6c1', 
+    '#fed136', '#f28b20', '#e94560', '#84142d'
+  ]
+};
+Map.addLayer(finalMpi, mpiVis, 'Global Marine Plastic Potential (Fixed MODIS)');
+
+// =========================================================================
+// 5. 【新增步驟】設定匯出 TIF 的下載範圍與導出任務
+// =========================================================================
+// 定義一個涵蓋全球主要海洋（南北緯 -60 到 +60 度，經度 -180 到 180）的矩形範圍
+// 這樣可以避開完全無觀測資料的南北極冰帽，大幅減少 TIF 檔案的無效肥大體積
+var exportRegion = ee.Geometry.Rectangle([-180, -60, 180, 60]);
+
+// 建立導出任務：將 TIF 檔案發送到你的 Google Drive
+Export.image.toDrive({
+  image: finalMpi,                               // 要下載的影像物件
+  description: 'Global_Marine_Plastic_Potential_2020', // GEE Tasks 頁面顯示的任務名稱
+  folder: 'GEE_Outputs',                         // 你的 Google Drive 雲端硬碟資料夾名稱（會自動建立）
+  fileNamePrefix: 'global_plastic_mpi_4km',      // 下載下來的 TIF 檔案名稱
+  scale: 4000,                                   // 解析度設定為 4000 公尺 (4公里)，與 MODIS 原生規格相同
+  region: exportRegion,                          // 限制下載的地理範圍
+  maxPixels: 1e9,                                // 放大最大像素限制，防止因全球尺度圖層過大而中斷
+  fileFormat: 'GeoTIFF'                          // 指定儲存為帶有地理座標的 GeoTIFF 格式
+});
+
+print('👉 匯出任務已建立！請點擊右側面板的 "Tasks" 分頁，找到該任務並點選 "Run" 開始下載。');
+
+// =========================================================================
+// 6. 標註全球五大著名塑料垃圾帶（Garbage Patches）作為科學驗證
+// =========================================================================
+var patches = [
+  ee.Feature(ee.Geometry.Point([-140, 32]), {name: 'North Pacific Garbage Patch'}),
+  ee.Feature(ee.Geometry.Point([-42, 28]), {name: 'North Atlantic Garbage Patch'}),
+  ee.Feature(ee.Geometry.Point([80, -28]), {name: 'Indian Ocean Garbage Patch'}),
+  ee.Feature(ee.Geometry.Point([-115, -30]), {name: 'South Pacific Garbage Patch'}),
+  ee.Feature(ee.Geometry.Point([-10, -30]), {name: 'South Atlantic Garbage Patch'})
+];
+var patchCollection = ee.FeatureCollection(patches);
+Map.addLayer(patchCollection.style({color: '#00FF00', pointSize: 9, pointShape: 'circle', fillColor: '#00FF0000'}), {}, 'Major Global Garbage Patches Centers');
