@@ -1,0 +1,100 @@
+/**
+ * 印尼全境沿海
+ * 海洋漂浮塑膠偵測 (Windrows Filtering) - 擴展版
+ */
+
+// 1. 定義研究區域 (ROI): 印尼全境邊界
+var indonesia = ee.FeatureCollection("FAO/GAUL/2015/level0")
+  .filter(ee.Filter.eq('ADM0_NAME', 'Indonesia'));
+
+Map.centerObject(indonesia, 5);
+Map.setOptions('SATELLITE');
+
+// 2. 篩選 Sentinel-2 L2A 影像
+// 警告：印尼全境的影像數量極大，建議先縮小時間範圍（例如 1 個月），避免運算超時
+var startDate = '2023-08-01'; 
+var endDate = '2023-08-31';
+
+var s2Collection = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+  .filterBounds(indonesia)
+  .filterDate(startDate, endDate)
+  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 20));
+
+// 3. 建立核心偵測函數 (將原先的單張邏輯封裝，以便 map 到整個 Collection)
+var detectPlastic = function(img) {
+  
+  // (A) 雲層遮罩
+  var qa = img.select('QA60');
+  var cloudBitMask = 1 << 10;
+  var cirrusBitMask = 1 << 11;
+  var mask = qa.bitwiseAnd(cloudBitMask).eq(0)
+    .and(qa.bitwiseAnd(cirrusBitMask).eq(0));
+  var clearImg = img.updateMask(mask);
+  
+  // (B) 水體提取與沿岸緩衝 (300m)
+  var ndwi = clearImg.normalizedDifference(['B3', 'B8']).rename('NDWI');
+  var waterMask = ndwi.gt(0.0);
+  
+  var bufferDistanceMeters = 300; 
+  var waterKernel = ee.Kernel.circle({radius: bufferDistanceMeters, units: 'meters'});
+  var deepWaterMask = waterMask.focalMin({kernel: waterKernel, iterations: 1});
+  var seaImage = clearImg.updateMask(deepWaterMask);
+  
+  // (C) 計算光譜指數 (FDI & NDVI)
+  var fdi = seaImage.expression(
+    'NIR - (RE2 + (SWIR1 - RE2) * ((842 - 665) / (1610 - 665)) * 10)', {
+      'NIR': seaImage.select('B8').multiply(0.0001),
+      'RE2': seaImage.select('B6').multiply(0.0001),
+      'SWIR1': seaImage.select('B11').multiply(0.0001)
+    }
+  ).rename('FDI');
+  
+  var ndvi = seaImage.normalizedDifference(['B8', 'B4']).rename('NDVI');
+  
+  // (D) 初步判定
+  var initialPlastic = fdi.gt(0.03).and(ndvi.lte(0.1));
+  
+  // (E) 幾何與連通性濾波
+  var connectedPixels = initialPlastic.connectedPixelCount({
+    maxSize: 50,
+    eightConnected: true
+  });
+  var sizeFiltered = initialPlastic.updateMask(connectedPixels.gte(5));
+  
+  var lineKernelH = ee.Kernel.rectangle({xRadius: 3, yRadius: 0, units: 'pixels'}); 
+  var lineKernelV = ee.Kernel.rectangle({xRadius: 0, yRadius: 3, units: 'pixels'}); 
+  
+  var isLinear = sizeFiltered.reduceNeighborhood({
+    reducer: ee.Reducer.max(),
+    kernel: lineKernelH
+  }).or(sizeFiltered.reduceNeighborhood({
+    reducer: ee.Reducer.max(),
+    kernel: lineKernelV
+  }));
+  
+  var filteredPlastic = sizeFiltered.updateMask(isLinear).rename('Plastic_Mask');
+  
+  // 回傳這張影像的塑膠遮罩（1 為有塑膠，其餘為空）
+  return filteredPlastic.toByte().set('system:time_start', img.get('system:time_start'));
+};
+
+// 4. 將偵測函數套用到整個影像集合
+var plasticCollection = s2Collection.map(detectPlastic);
+
+// 5. 聚合結果：該期間內任何一天只要有偵測到，就保留在畫面上 (取 max)
+var plasticMax = plasticCollection.max();
+
+// 6. 圖層可視化
+// 為了在全國尺度下能看見，我們加上印尼海岸線參考
+var empty = ee.Image().byte();
+var coastOutline = empty.paint({
+  featureCollection: indonesia,
+  color: 1,
+  width: 1
+});
+Map.addLayer(coastOutline, {palette: ['ffffff']}, 'Indonesia Coastline', true, 0.5);
+
+// 顯示最終的全國塑膠積聚熱點
+Map.addLayer(plasticMax.mask(plasticMax), {palette: ['ff0000']}, '全國塑膠風積帶 (紅色)', true);
+
+print('分析的影像總數:', s2Collection.size());
