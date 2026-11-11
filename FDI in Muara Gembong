@@ -1,0 +1,100 @@
+/**
+ * 雅加達灣東側 Muara Gembong / 芝塔龍河口
+ * 海洋漂浮塑膠偵測：加大沿岸緩衝區 + 幾何長條連通性濾波 (Windrows Filtering)
+ */
+
+// 1. 定義研究區域 (ROI): 芝塔龍河口外海
+var roi = ee.Geometry.Polygon([
+  [[106.90, -5.90],
+   [107.15, -5.90],
+   [107.15, -6.10],
+   [106.90, -6.10]]
+]);
+
+Map.centerObject(roi, 12);
+Map.setOptions('SATELLITE');
+
+// 2. 篩選 Sentinel-2 L2A 影像
+var s2Collection = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+  .filterBounds(roi)
+  .filterDate('2023-01-01', '2023-12-31')
+  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 20))
+  .sort('CLOUDY_PIXEL_PERCENTAGE');
+
+var rawImage = s2Collection.first().clip(roi);
+
+// 3. 雲層遮罩
+function maskClouds(img) {
+  var qa = img.select('QA60');
+  var cloudBitMask = 1 << 10;
+  var cirrusBitMask = 1 << 11;
+  var mask = qa.bitwiseAnd(cloudBitMask).eq(0)
+    .and(qa.bitwiseAnd(cirrusBitMask).eq(0));
+  return img.updateMask(mask);
+}
+
+var image = maskClouds(rawImage);
+
+// 4. 水體提取與「加大沿岸緩衝距離」
+// 使用 NDWI 區分陸地與海洋
+var ndwi = image.normalizedDifference(['B3', 'B8']).rename('NDWI');
+var waterMask = ndwi.gt(0.0);
+
+// 將緩衝距離加大至 300 公尺（約 30 個 Sentinel-2 像素），徹底排除碎波帶與近岸淺水底質
+var bufferDistanceMeters = 300; 
+var waterKernel = ee.Kernel.circle({radius: bufferDistanceMeters, units: 'meters'});
+var deepWaterMask = waterMask.focalMin({kernel: waterKernel, iterations: 1});
+
+var seaImage = image.updateMask(deepWaterMask);
+
+// 5. 計算光譜指數：FDI 與 NDVI (Biermann et al., 2020)
+var fdi = seaImage.expression(
+  'NIR - (RE2 + (SWIR1 - RE2) * ((842 - 665) / (1610 - 665)) * 10)', {
+    'NIR': seaImage.select('B8').multiply(0.0001),
+    'RE2': seaImage.select('B6').multiply(0.0001),
+    'SWIR1': seaImage.select('B11').multiply(0.0001)
+  }
+).rename('FDI');
+
+var ndvi = seaImage.normalizedDifference(['B8', 'B4']).rename('NDVI');
+
+// 6. 初步候選像素判定（FDI > 0.01 且 NDVI <= 0.1 為疑似塑膠）
+var initialPlastic = fdi.gt(0.03).and(ndvi.lte(0.1));
+
+// 7. 幾何長條連通性濾波 (Windrows Filtering)
+// (1) 計算相鄰連通像元數量 (8-鄰域)，濾除小於 5 個像素（500 平方公尺）的零星孤立噪點
+var connectedPixels = initialPlastic.connectedPixelCount({
+  maxSize: 50,
+  eightConnected: true
+});
+var sizeFiltered = initialPlastic.updateMask(connectedPixels.gte(5));
+
+// (2) 長條形狀（幾何長寬比）濾波：
+// 採用 7 像素（≈ 70 公尺）長度的矩形核，分別檢測水平方向與垂直方向的條狀聚集
+// 參考 Cózar et al. (2024) 提出的 >70m 帶狀聚集特徵 (Windrows)
+var lineKernelH = ee.Kernel.rectangle({xRadius: 3, yRadius: 0, units: 'pixels'}); // 水平 7x1 像素
+var lineKernelV = ee.Kernel.rectangle({xRadius: 0, yRadius: 3, units: 'pixels'}); // 垂直 1x7 像素
+
+// 水平或垂直方向任一呈現連續條狀，即保留
+var isLinear = sizeFiltered.reduceNeighborhood({
+  reducer: ee.Reducer.max(),
+  kernel: lineKernelH
+}).or(sizeFiltered.reduceNeighborhood({
+  reducer: ee.Reducer.max(),
+  kernel: lineKernelV
+}));
+
+// 最終過濾後的塑膠風積帶圖層
+var filteredPlastic = sizeFiltered.updateMask(isLinear).rename('Filtered_Plastic_Windrows');
+// 8. 圖層可視化
+Map.addLayer(image, {bands: ['B4', 'B3', 'B2'], min: 0, max: 3000}, 'Sentinel-2 RGB (True Color)');
+Map.addLayer(fdi, {min: -0.01, max: 0.05, palette: ['0000ff', '00ffff', 'ffff00', 'ff0000']}, 'FDI (Raw)', false);
+
+// 原始未過濾結果（半透明黃色，方便比對誤判）
+Map.addLayer(initialPlastic.mask(initialPlastic), {palette: ['ffff00']}, '原始偵測 (未幾何濾波)', false);
+
+// 經過沿岸緩衝 + 幾何長條濾波後的最終塑膠風積帶（高亮紅色）
+Map.addLayer(filteredPlastic.mask(filteredPlastic), {palette: ['ff0000']}, '最終塑膠風積帶 (紅色: Windrows)');
+
+print('使用的 Sentinel-2 影像 ID:', rawImage.get('PRODUCT_ID'));
+print('影像拍攝日期:', rawImage.date().format('yyyy-MM-dd HH:mm:ss'));
