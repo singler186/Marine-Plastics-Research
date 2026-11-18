@@ -1,0 +1,196 @@
+/**
+ * 印尼沿海 海洋漂浮塑膠偵測 + 面積計算（v3：降低誤判）
+ *
+ * v3 修改：
+ *  1. 修正連通濾波：原本 maxSize=50 時，大片區域的計數會停在 50，因此「整片」都會通過 gte(5)。
+ *     現在只保留 MIN_PATCH ≤ 斑塊大小 < MAX_PATCH 的小斑塊（大片濁水、藻華、反光會被剔除）
+ *  2. 新增「局部異常」條件 dFDI：FDI 必須明顯高於周圍 150 m 的背景
+ *     （風積帶是細長的異常；河口濁水、太陽反光是大範圍偏高，會被扣掉）
+ *  3. 新增診斷區：挑最晴朗的一張影像，顯示真色 / FDI / dFDI / 偵測結果，用來校正門檻
+ *  4. 地圖改顯示「至少偵測到 2 次」的像素，減少單次雜訊
+ */
+
+// ===== 0. 參數 =====
+var year = 2023;
+var startDate = ee.Date.fromYMD(year, 7, 1);
+var endDate   = ee.Date.fromYMD(year, 10, 1);
+var CS_THRESHOLD = 0.6;     // Cloud Score+ 門檻
+var SHORE_BUFFER_M = 300;   // 離岸距離
+var SITE = 'JakartaBay';
+
+// --- 偵測門檻（請用第 9 節的診斷圖層校正）---
+var FDI_ABS  = 0.03;        // FDI 絕對門檻
+var FDI_ANOM = 0.02;        // FDI 高出局部背景的量
+var BG_RADIUS_PX = 15;      // 背景視窗半徑（像素；15 px ≈ 150 m）
+var MIN_PATCH = 5;          // 斑塊最小像素數
+var MAX_PATCH = 200;        // 斑塊上限：≥ 這個大小視為大片水色異常，剔除
+
+// ===== 1. 研究區（座標為示意）=====
+var aoi = ee.Geometry.Rectangle([106.65, -6.15, 107.05, -5.85]);
+
+var indonesia = ee.FeatureCollection('FAO/GAUL/2015/level0')
+  .filter(ee.Filter.eq('ADM0_NAME', 'Indonesia'));
+
+Map.centerObject(aoi, 10);
+Map.setOptions('SATELLITE');
+
+// ===== 2. 靜態離岸區遮罩 =====
+var land = ee.ImageCollection('ESA/WorldCover/v200').first().neq(80).unmask(0);
+var nearLand = land.focalMax({kernel: ee.Kernel.circle({radius: SHORE_BUFFER_M, units: 'meters'})});
+var offshore = nearLand.not().selfMask();
+
+// ===== 3. 影像 + Cloud Score+ =====
+var csPlus = ee.ImageCollection('GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED');
+
+var s2Collection = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+  .filterBounds(aoi)
+  .filterDate(startDate, endDate)
+  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 40))
+  .linkCollection(csPlus, ['cs_cdf']);
+
+// ===== 4. 計算指數（FDI、dFDI、NDVI、valid）=====
+var computeIndices = function(img) {
+  var seaImage = img
+    .updateMask(img.select('cs_cdf').gte(CS_THRESHOLD))
+    .updateMask(offshore);
+
+  var ndwi = seaImage.normalizedDifference(['B3', 'B8']);
+  var valid = ndwi.gt(0).unmask(0).rename('valid');
+  seaImage = seaImage.updateMask(ndwi.gt(0));
+
+  var fdi = seaImage.expression(
+    'NIR - (RE2 + (SWIR1 - RE2) * ((842 - 665) / (1610 - 665)) * 10)', {
+      'NIR':   seaImage.select('B8').multiply(0.0001),
+      'RE2':   seaImage.select('B6').multiply(0.0001),
+      'SWIR1': seaImage.select('B11').multiply(0.0001)
+    }).rename('FDI');
+
+  var ndvi = seaImage.normalizedDifference(['B8', 'B4']).rename('NDVI');
+
+  // 局部背景：方形視窗平均（boxcar 最佳化，速度快）
+  var fdiBg = fdi.reduceNeighborhood({
+    reducer: ee.Reducer.mean(),
+    kernel: ee.Kernel.square({radius: BG_RADIUS_PX, units: 'pixels'}),
+    optimization: 'boxcar'
+  });
+  var dfdi = fdi.subtract(fdiBg).rename('dFDI');
+
+  return ee.Image.cat([fdi, dfdi, ndvi, valid])
+    .copyProperties(img, ['system:time_start']);
+};
+
+// ===== 5. 偵測 =====
+var detectPlastic = function(img) {
+  var ix = ee.Image(computeIndices(img));
+
+  var initialPlastic = ix.select('FDI').gt(FDI_ABS)
+    .and(ix.select('dFDI').gt(FDI_ANOM))
+    .and(ix.select('NDVI').lte(0.1))
+    .selfMask();
+
+  var cc = initialPlastic.connectedPixelCount({maxSize: MAX_PATCH, eightConnected: true});
+  var filteredPlastic = initialPlastic.updateMask(cc.gte(MIN_PATCH).and(cc.lt(MAX_PATCH)));
+
+  var valid = ix.select('valid');
+  var plastic = filteredPlastic.unmask(0).and(valid).rename('plastic');
+
+  return plastic.addBands(valid).toByte()
+    .copyProperties(img, ['system:time_start']);
+};
+
+var stack = s2Collection.map(detectPlastic);
+
+// ===== 6. 聚合 =====
+var detCount = stack.select('plastic').sum();
+var obsCount = stack.select('valid').sum();
+var everPlastic = detCount.gt(0).selfMask();
+var frequency = detCount.divide(obsCount).updateMask(obsCount.gt(0));
+
+var nImages = s2Collection.size();
+print('年份', year, '影像數', nImages);
+
+// ===== 7. 面積統計 → 匯出 =====
+var pixA = ee.Image.pixelArea();
+
+var stats = ee.Dictionary(ee.Image.cat([
+  everPlastic.multiply(pixA).rename('union_area_m2'),
+  detCount.gte(2).selfMask().multiply(pixA).rename('repeat2_area_m2'),   // 至少偵測到 2 次的面積
+  detCount.multiply(pixA).rename('plastic_obs_area_m2'),
+  obsCount.multiply(pixA).rename('sea_obs_area_m2')
+]).reduceRegion({
+  reducer: ee.Reducer.sum(), geometry: aoi, scale: 10, maxPixels: 1e13, tileScale: 16
+}));
+
+var coveragePpm = ee.Number(stats.get('plastic_obs_area_m2'))
+  .divide(stats.get('sea_obs_area_m2')).multiply(1e6);
+var meanAreaPerScene = ee.Number(stats.get('plastic_obs_area_m2')).divide(nImages);
+
+var rain = ee.ImageCollection('UCSB-CHG/CHIRPS/DAILY')
+  .filterDate(startDate.advance(-30, 'day'), endDate)
+  .sum()
+  .reduceRegion({reducer: ee.Reducer.mean(), geometry: aoi.buffer(20000), scale: 5000})
+  .get('precipitation');
+
+var summary = ee.Feature(null, stats)
+  .set('site', SITE).set('year', year).set('n_images', nImages)
+  .set('coverage_ppm', coveragePpm)
+  .set('mean_area_per_scene_m2', meanAreaPerScene)
+  .set('union_area_km2', ee.Number(stats.get('union_area_m2')).divide(1e6))
+  .set('rain_mm', rain)
+  .set('FDI_ABS', FDI_ABS).set('FDI_ANOM', FDI_ANOM)
+  .set('MIN_PATCH', MIN_PATCH).set('MAX_PATCH', MAX_PATCH);
+
+Export.table.toDrive({
+  collection: ee.FeatureCollection([summary]),
+  description: 'plastic_summary_' + SITE + '_' + year,
+  folder: 'GEE_plastic',
+  fileFormat: 'CSV'
+});
+
+// ===== 8. 每張影像的時間序列 → 匯出 =====
+var perScene = stack.map(function(img) {
+  var s = img.multiply(pixA).reduceRegion({
+    reducer: ee.Reducer.sum(), geometry: aoi, scale: 10, maxPixels: 1e13, tileScale: 16
+  });
+  return ee.Feature(null, {
+    date: img.date().format('YYYY-MM-dd'),
+    plastic_m2: s.get('plastic'),
+    sea_obs_m2: s.get('valid')
+  });
+});
+
+Export.table.toDrive({
+  collection: perScene,
+  description: 'plastic_perScene_' + SITE + '_' + year,
+  folder: 'GEE_plastic',
+  fileFormat: 'CSV'
+});
+
+// ===== 9. 診斷：單張最晴朗影像（用來校正門檻）=====
+var testImg = ee.Image(s2Collection.sort('CLOUDY_PIXEL_PERCENTAGE').first());
+var testIx = ee.Image(computeIndices(testImg));
+var testDet = ee.Image(detectPlastic(testImg)).select('plastic');
+print('診斷影像日期', testImg.date().format('YYYY-MM-dd'));
+
+Map.addLayer(testImg.clip(aoi), {bands: ['B4', 'B3', 'B2'], min: 0, max: 1500}, '診斷1：真色', false);
+Map.addLayer(testIx.select('FDI').clip(aoi),
+  {min: -0.02, max: 0.08, palette: ['000080', 'ffffff', 'ff0000']}, '診斷2：FDI', false);
+Map.addLayer(testIx.select('dFDI').clip(aoi),
+  {min: -0.03, max: 0.03, palette: ['0000ff', 'ffffff', 'ff0000']}, '診斷3：dFDI（局部異常）', false);
+Map.addLayer(testDet.selfMask().clip(aoi), {palette: ['ff00ff']}, '診斷4：該日偵測結果', false);
+
+// 小範圍直方圖（AOI 中心半徑 3 km，20 m 解析度，避免超時）
+var testRegion = aoi.centroid(1).buffer(3000);
+print('FDI 直方圖（AOI 中心 3 km）', ui.Chart.image.histogram({
+  image: testIx.select('FDI'), region: testRegion, scale: 20, maxBuckets: 80
+}));
+
+// ===== 10. 視覺化 =====
+var coastOutline = ee.Image().byte().paint({featureCollection: indonesia, color: 1, width: 1});
+Map.addLayer(coastOutline, {palette: ['ffffff']}, 'Coastline', true, 0.5);
+Map.addLayer(aoi, {color: 'yellow'}, 'AOI', false);
+Map.addLayer(offshore.clip(aoi), {palette: ['00ffff']}, '離岸區遮罩（檢查用）', false);
+Map.addLayer(everPlastic.clip(aoi), {palette: ['ff0000']}, '曾偵測到 ≥1 次（易含雜訊）', false);
+Map.addLayer(detCount.gte(2).selfMask().clip(aoi), {palette: ['ff0000']}, '偵測到 ≥2 次 (紅)');
+Map.addLayer(frequency.updateMask(detCount.gt(0)).clip(aoi),
+  {min: 0, max: 0.3, palette: ['ffff00', 'ff0000']}, '出現頻率', false);
