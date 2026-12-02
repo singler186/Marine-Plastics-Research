@@ -1,0 +1,106 @@
+// 1. 定義研究區域 (ROI): 印尼全境邊界
+var indonesia = ee.FeatureCollection("FAO/GAUL/2015/level0")
+  .filter(ee.Filter.eq('ADM0_NAME', 'Indonesia'));
+
+Map.centerObject(indonesia, 5);
+
+// ==========================================
+// 【省算力關鍵 1】將水體遮罩與沿岸緩衝「移出」迴圈
+// ==========================================
+// 使用 JRC 全球靜態地表水資料，避免對數千張影像重複計算 NDWI 與消耗極大算力的 focalMin
+var jrcWater = ee.Image("JRC/GSW1_4/GlobalSurfaceWater").select('max_extent').eq(1);
+var waterKernel = ee.Kernel.circle({radius: 300, units: 'meters'});
+var staticDeepSeaMask = jrcWater.focalMin({kernel: waterKernel, iterations: 1});
+
+
+// 2. 篩選 Sentinel-2 L2A 影像
+var startDate = '2023-08-01'; 
+var endDate = '2023-08-31';
+
+var s2Collection = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+  .filterBounds(indonesia)
+  .filterDate(startDate, endDate)
+  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 20))
+  // 【省算力關鍵 2】提早剔除無用波段，大幅減少載入記憶體的資料量
+  .select(['B3', 'B4', 'B6', 'B8', 'B11', 'QA60']); 
+
+// 3. 建立核心偵測函數
+var detectPlastic = function(img) {
+  
+  // (A) 雲層遮罩
+  var qa = img.select('QA60');
+  var cloudBitMask = 1 << 10;
+  var cirrusBitMask = 1 << 11;
+  var mask = qa.bitwiseAnd(cloudBitMask).eq(0)
+    .and(qa.bitwiseAnd(cirrusBitMask).eq(0));
+  var clearImg = img.updateMask(mask);
+  
+  // (B) 應用外部定義好的靜態深海遮罩
+  var seaImage = clearImg.updateMask(staticDeepSeaMask);
+  
+  // (C) 計算光譜指數 (FDI & NDVI)
+  var fdi = seaImage.expression(
+    'NIR - (RE2 + (SWIR1 - RE2) * ((842 - 665) / (1610 - 665)) * 10)', {
+      'NIR': seaImage.select('B8').multiply(0.0001),
+      'RE2': seaImage.select('B6').multiply(0.0001),
+      'SWIR1': seaImage.select('B11').multiply(0.0001)
+    }
+  ).rename('FDI');
+  
+  var ndvi = seaImage.normalizedDifference(['B8', 'B4']).rename('NDVI');
+  
+  // (D) 初步判定
+  var initialPlastic = fdi.gt(0.03).and(ndvi.lte(0.1));
+  
+  // (E) 幾何與連通性濾波
+  var connectedPixels = initialPlastic.connectedPixelCount({
+    maxSize: 50,
+    eightConnected: true
+  });
+  var sizeFiltered = initialPlastic.updateMask(connectedPixels.gte(5));
+  
+  var lineKernelH = ee.Kernel.rectangle({xRadius: 3, yRadius: 0, units: 'pixels'}); 
+  var lineKernelV = ee.Kernel.rectangle({xRadius: 0, yRadius: 3, units: 'pixels'}); 
+  
+  var isLinear = sizeFiltered.reduceNeighborhood({
+    reducer: ee.Reducer.max(),
+    kernel: lineKernelH
+  }).or(sizeFiltered.reduceNeighborhood({
+    reducer: ee.Reducer.max(),
+    kernel: lineKernelV
+  }));
+  
+  // 將有塑膠的像素設為 1，其餘作為 Mask 濾掉
+  var filteredPlastic = sizeFiltered.updateMask(isLinear).rename('Plastic_Mask');
+  
+  return filteredPlastic.toByte();
+};
+
+// 4. 將偵測函數套用到整個影像集合並取 Max
+var plasticCollection = s2Collection.map(detectPlastic);
+var plasticMax = plasticCollection.max(); // 最終只有 1 (有塑膠) 或 NoData
+
+// 5. 圖層可視化預覽 (供 Code Editor 檢視)
+var empty = ee.Image().byte();
+var coastOutline = empty.paint({featureCollection: indonesia, color: 1, width: 1});
+Map.addLayer(coastOutline, {palette: ['ffffff']}, 'Indonesia Coastline', true, 0.5);
+Map.addLayer(plasticMax, {palette: ['ff0000']}, 'Marine Plastic Detections', true);
+
+print('分析的影像總數:', s2Collection.size());
+
+// ==========================================
+// 6. 匯出為 GeoTIFF 到 Google Drive (供 QGIS 使用)
+// ==========================================
+Export.image.toDrive({
+  image: plasticMax,
+  description: 'Indonesia_Marine_Plastic_202308', // Drive 中的檔案名稱
+  folder: 'GEE_Exports', // Drive 中的資料夾名稱
+  region: indonesia.geometry(),
+  // 【省算力關鍵 3】適當的 scale 設置
+  scale: 20, // Sentinel-2 原本為 10m，若只為全境製圖，改為 20m 可省下 75% 算力與容量。如需極度精細可改回 10。
+  crs: 'EPSG:4326',
+  maxPixels: 1e13,
+  formatOptions: {
+    cloudOptimized: true // 確保在 QGIS 載入大檔案時速度更快
+  }
+});
