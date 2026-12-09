@@ -1,0 +1,20 @@
+// 研究區：縮小到雅加達灣（請依實際海灣範圍微調）
+var aoi = ee.Geometry.Rectangle([106.70, -6.12, 107.02, -5.92]);
+
+var land = ee.ImageCollection('ESA/WorldCover/v200').first().neq(80).unmask(0);
+var offshore = land
+  .focalMax({kernel: ee.Kernel.circle({radius: 300, units: 'meters'})})
+  .not()
+  .toByte();
+
+Map.centerObject(aoi, 11);
+Map.addLayer(offshore.selfMask().clip(aoi), {palette: ['00ffff']}, '離岸遮罩');
+
+Export.image.toAsset({
+  image: offshore.clip(aoi),
+  description: 'jakarta_offshore_mask',
+  assetId: 'jakarta_offshore_mask',
+  region: aoi,
+  scale: 10,
+  maxPixels: 1e10
+});
