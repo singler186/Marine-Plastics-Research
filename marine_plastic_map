@@ -1,0 +1,121 @@
+/**
+ * 雅加達灣 乾季漂浮垃圾帶 逐年地圖匯出（給 QGIS 用）
+ * 偵測方法與 CSV 統計版相同；每次改 YEAR 匯出一年
+ */
+
+// ===== 0. 參數 =====
+var YEAR = 2025;                 // ← 每次改這裡
+var SITE = 'JakartaBay';
+var OFFSHORE_ASSET = 'projects/ee-singler97/assets/jakarta_offshore_mask';
+
+var TILE_CLOUD_MAX = 60;
+var MIN_CLEAR = 0.8;             // 與統計分析一致（晴空比例 ≥ 0.8）
+var CS_THRESHOLD = 0.6;
+var FDI_ABOVE_MED = 0.02;
+var FDI_ANOM = 0.02;
+var BG_RADIUS_PX = 15;
+var MIN_PATCH = 5;
+var MAX_PATCH = 200;
+
+var aoi = ee.Geometry.Rectangle([106.70, -6.12, 107.02, -5.92]);
+var offshore = ee.Image(OFFSHORE_ASSET).selfMask();
+var csPlus = ee.ImageCollection('GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED');
+
+// ===== 1. 每日 mosaic + 晴空比例 =====
+var buildDaily = function(start, end) {
+  var s2 = ee.ImageCollection('COPERNICUS/S2_HARMONIZED')
+    .filterBounds(aoi)
+    .filterDate(start, end)
+    .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', TILE_CLOUD_MAX))
+    .linkCollection(csPlus, ['cs_cdf']);
+
+  var dayList = s2.aggregate_array('system:time_start')
+    .map(function(t) { return ee.Date(t).format('YYYY-MM-dd'); })
+    .distinct();
+
+  var daily = ee.ImageCollection.fromImages(dayList.map(function(d) {
+    var day  = ee.Date.parse('YYYY-MM-dd', d);
+    var imgs = s2.filterDate(day, day.advance(1, 'day'));
+    var proj = imgs.first().select('B8').projection();
+    var mos = imgs.mosaic().setDefaultProjection(proj);
+    var clearFrac = mos.select('cs_cdf').gte(CS_THRESHOLD).updateMask(offshore)
+      .reduceRegion({reducer: ee.Reducer.mean(), geometry: aoi, scale: 60, maxPixels: 1e9})
+      .get('cs_cdf');
+    return mos.set('system:time_start', day.millis()).set('date', d).set('clear_frac', clearFrac);
+  }));
+
+  return daily.filter(ee.Filter.gte('clear_frac', MIN_CLEAR));
+};
+
+// ===== 2. 偵測（與統計版相同）=====
+var detectPlastic = function(img) {
+  var sea = img
+    .updateMask(img.select('cs_cdf').gte(CS_THRESHOLD))
+    .updateMask(offshore);
+  var valid = sea.select('B8').mask().rename('valid');
+
+  var fdi = sea.expression(
+    'NIR - (RE2 + (SWIR1 - RE2) * ((842 - 665) / (1610 - 665)) * 10)', {
+      'NIR':   sea.select('B8').multiply(0.0001),
+      'RE2':   sea.select('B6').multiply(0.0001),
+      'SWIR1': sea.select('B11').multiply(0.0001)
+    }).rename('FDI');
+
+  var medDict = fdi.reduceRegion({reducer: ee.Reducer.median(), geometry: aoi, scale: 60, maxPixels: 1e9});
+  var fdiMed = ee.Number(ee.Algorithms.If(medDict.get('FDI'), medDict.get('FDI'), 0));
+
+  var ndvi = sea.normalizedDifference(['B8', 'B4']);
+  var dfdi = fdi.subtract(fdi.reduceNeighborhood({
+    reducer: ee.Reducer.mean(),
+    kernel: ee.Kernel.square({radius: BG_RADIUS_PX, units: 'pixels'}),
+    optimization: 'boxcar'
+  }));
+
+  var cand = fdi.gt(fdiMed.add(FDI_ABOVE_MED))
+    .and(dfdi.gt(FDI_ANOM))
+    .and(ndvi.lte(0.1))
+    .selfMask();
+  var cc = cand.connectedPixelCount({maxSize: MAX_PATCH, eightConnected: true});
+  var plastic = cand.updateMask(cc.gte(MIN_PATCH).and(cc.lt(MAX_PATCH)))
+    .unmask(0).and(valid.unmask(0)).rename('plastic');
+
+  return ee.Image(plastic.addBands(valid.unmask(0)).toByte()
+    .copyProperties(img, ['system:time_start', 'date']));
+};
+
+// ===== 3. 逐年彙整 =====
+var daily = buildDaily(ee.Date.fromYMD(YEAR, 6, 1), ee.Date.fromYMD(YEAR, 10, 1));
+print(YEAR + ' 乾季納入影像數（晴空比例 ≥ ' + MIN_CLEAR + '）', daily.size());
+print('納入的日期', daily.aggregate_array('date'));
+
+var stack = daily.map(detectPlastic);
+var detCount = stack.select('plastic').sum().rename('det_count');
+var obsCount = stack.select('valid').sum().rename('obs_count');
+var freqPermille = detCount.divide(obsCount.max(1)).multiply(1000).round()
+  .rename('freq_permille');
+
+// 陸地與近岸（離岸遮罩以外）一律為 0
+var outImg = ee.Image.cat([detCount, obsCount, freqPermille])
+  .updateMask(offshore).unmask(0).toUint16().clip(aoi);
+
+// ===== 4. 匯出 GeoTIFF =====
+Export.image.toDrive({
+  image: outImg,
+  description: 'LWDmap_' + SITE + '_dry_' + YEAR,
+  folder: 'GEE_plastic_maps',
+  fileNamePrefix: 'LWDmap_' + SITE + '_dry_' + YEAR,
+  region: aoi,
+  scale: 10,
+  crs: 'EPSG:32748',          // UTM 48S，QGIS 量測距離與面積較方便
+  maxPixels: 1e10,
+  fileFormat: 'GeoTIFF',
+  formatOptions: {cloudOptimized: true}
+});
+
+// ===== 5. 預覽（確認無誤後可註解掉，節省運算）=====
+Map.centerObject(aoi, 11);
+Map.setOptions('SATELLITE');
+Map.addLayer(freqPermille.updateMask(detCount.gt(0)).updateMask(offshore).clip(aoi),
+  {min: 0, max: 300, palette: ['ffff00', 'ff8800', 'ff0000']}, YEAR + ' 出現頻率（‰）');
+Map.addLayer(detCount.gte(2).selfMask().updateMask(offshore).clip(aoi),
+  {palette: ['ff00ff']}, YEAR + ' 偵測 ≥ 2 次', false);
