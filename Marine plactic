@@ -1,0 +1,163 @@
+/**
+ * 雅加達灣 乾季（6–9 月）漂浮垃圾帶偵測 — 正式版 v2
+ * 改用 L1C（2017 起全球可用），以海灣晴空比例篩選影像
+ */
+
+// ===== 0. 參數 =====
+var YEARS = [2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025];
+var SITE = 'JakartaBay';
+var OFFSHORE_ASSET = 'projects/ee-singler97/assets/jakarta_offshore_mask';
+
+var TILE_CLOUD_MAX = 60;    // 圖幅雲量預篩（寬鬆）
+var MIN_CLEAR = 0.3;        // 海灣離岸區晴空比例下限
+var CS_THRESHOLD = 0.6;
+var FDI_ABOVE_MED = 0.02;   // 高於當天海灣 FDI 中位數的量（取代固定的 FDI_ABS）
+var FDI_ANOM = 0.02;
+var BG_RADIUS_PX = 15;
+var MIN_PATCH = 5;
+var MAX_PATCH = 200;
+
+var aoi = ee.Geometry.Rectangle([106.70, -6.12, 107.02, -5.92]);
+var catchment = ee.Geometry.Rectangle([106.60, -6.80, 107.20, -6.05]);  // 示意範圍
+
+var offshore = ee.Image(OFFSHORE_ASSET).selfMask();
+var csPlus = ee.ImageCollection('GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED');
+var chirps = ee.ImageCollection('UCSB-CHG/CHIRPS/DAILY');
+var pixA = ee.Image.pixelArea();
+
+// ===== 1. 建立每日 mosaic，並計算海灣晴空比例 =====
+var buildDaily = function(start, end) {
+  var s2 = ee.ImageCollection('COPERNICUS/S2_HARMONIZED')
+    .filterBounds(aoi)
+    .filterDate(start, end)
+    .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', TILE_CLOUD_MAX))
+    .linkCollection(csPlus, ['cs_cdf']);
+
+  var dayList = s2.aggregate_array('system:time_start')
+    .map(function(t) { return ee.Date(t).format('YYYY-MM-dd'); })
+    .distinct();
+
+  var daily = ee.ImageCollection.fromImages(dayList.map(function(d) {
+    var day  = ee.Date.parse('YYYY-MM-dd', d);
+    var imgs = s2.filterDate(day, day.advance(1, 'day'));
+    var proj = imgs.first().select('B8').projection();
+    var mos = imgs.mosaic().setDefaultProjection(proj);
+    var clearFrac = mos.select('cs_cdf').gte(CS_THRESHOLD).updateMask(offshore)
+      .reduceRegion({reducer: ee.Reducer.mean(), geometry: aoi, scale: 60, maxPixels: 1e9})
+      .get('cs_cdf');
+    return mos
+      .set('system:time_start', day.millis())
+      .set('date', d)
+      .set('n_granules', imgs.size())
+      .set('clear_frac', clearFrac);
+  }));
+
+  return daily.filter(ee.Filter.gte('clear_frac', MIN_CLEAR));
+};
+
+// ===== 2. 偵測 =====
+var detectPlastic = function(img) {
+  var sea = img
+    .updateMask(img.select('cs_cdf').gte(CS_THRESHOLD))
+    .updateMask(offshore);
+  var valid = sea.select('B8').mask().rename('valid');
+
+  var fdi = sea.expression(
+    'NIR - (RE2 + (SWIR1 - RE2) * ((842 - 665) / (1610 - 665)) * 10)', {
+      'NIR':   sea.select('B8').multiply(0.0001),
+      'RE2':   sea.select('B6').multiply(0.0001),
+      'SWIR1': sea.select('B11').multiply(0.0001)
+    }).rename('FDI');
+
+  // 當天海灣 FDI 中位數（背景）
+  var fdiMed = ee.Number(ee.Algorithms.If(
+    fdi.reduceRegion({reducer: ee.Reducer.median(), geometry: aoi, scale: 60, maxPixels: 1e9}).get('FDI'),
+    fdi.reduceRegion({reducer: ee.Reducer.median(), geometry: aoi, scale: 60, maxPixels: 1e9}).get('FDI'),
+    0
+  ));
+
+  var ndvi = sea.normalizedDifference(['B8', 'B4']);
+  var dfdi = fdi.subtract(fdi.reduceNeighborhood({
+    reducer: ee.Reducer.mean(),
+    kernel: ee.Kernel.square({radius: BG_RADIUS_PX, units: 'pixels'}),
+    optimization: 'boxcar'
+  }));
+
+  var cand = fdi.gt(fdiMed.add(FDI_ABOVE_MED))
+    .and(dfdi.gt(FDI_ANOM))
+    .and(ndvi.lte(0.1))
+    .selfMask();
+  var cc = cand.connectedPixelCount({maxSize: MAX_PATCH, eightConnected: true});
+  var plastic = cand.updateMask(cc.gte(MIN_PATCH).and(cc.lt(MAX_PATCH)))
+    .unmask(0).and(valid.unmask(0)).rename('plastic');
+
+  return ee.Image(plastic.addBands(valid.unmask(0)).toByte()
+    .copyProperties(img, ['system:time_start', 'date', 'n_granules', 'clear_frac'])
+    .set('fdi_median', fdiMed));
+};
+// ===== 3. 逐年建立匯出任務 =====
+
+var rainBefore = function(day, n) {
+  return chirps.filterDate(day.advance(-n, 'day'), day).sum()
+    .reduceRegion({reducer: ee.Reducer.mean(), geometry: catchment, scale: 5566})
+    .get('precipitation');
+};
+
+YEARS.forEach(function(year) {
+  var daily = buildDaily(ee.Date.fromYMD(year, 6, 1), ee.Date.fromYMD(year, 10, 1));
+  print(year + ' 乾季有效日期數', daily.size());
+
+  var perScene = daily.map(detectPlastic).map(function(img) {
+    var s = img.multiply(pixA).reduceRegion({
+      reducer: ee.Reducer.sum(), geometry: aoi, scale: 10, maxPixels: 1e10, tileScale: 4
+    });
+    var day = img.date();
+    var p = ee.Number(s.get('plastic'));
+    var v = ee.Number(s.get('valid'));
+    return ee.Feature(null, {
+      site: SITE, date: img.get('date'), year: year, month: day.get('month'),
+      n_granules: img.get('n_granules'), clear_frac: img.get('clear_frac'),
+      fdi_median: img.get('fdi_median'),                                   // ← 新增
+      plastic_m2: p, sea_obs_m2: v,
+      lwd_ppm: ee.Algorithms.If(v.gt(0), p.divide(v).multiply(1e6), null),
+      rain_3d_mm:  rainBefore(day, 3),
+      rain_7d_mm:  rainBefore(day, 7),
+      rain_14d_mm: rainBefore(day, 14),
+      rain_30d_mm: rainBefore(day, 30)
+    });
+  });
+
+  Export.table.toDrive({
+    collection: perScene,
+    description: 'plastic_' + SITE + '_L1C_dry_' + year,
+    folder: 'GEE_plastic',
+    fileFormat: 'CSV',
+    selectors: ['site', 'date', 'year', 'month', 'n_granules', 'clear_frac',
+                'fdi_median',                                              // ← 新增
+                'plastic_m2', 'sea_obs_m2', 'lwd_ppm',
+                'rain_3d_mm', 'rain_7d_mm', 'rain_14d_mm', 'rain_30d_mm']
+  });
+});
+
+// ===== 4. 診斷：用 L1C 重新確認門檻（確認完可整段註解掉）=====
+var testDaily = buildDaily(ee.Date('2023-06-01'), ee.Date('2023-10-01'))
+  .sort('clear_frac', false);
+var testImg = ee.Image(testDaily.first());
+print('診斷影像', testImg.get('date'), '晴空比例', testImg.get('clear_frac'));
+print('當天 FDI 中位數', detectPlastic(testImg).get('fdi_median'));
+
+var testSea = testImg.updateMask(testImg.select('cs_cdf').gte(CS_THRESHOLD)).updateMask(offshore);
+var testFdi = testSea.expression(
+  'NIR - (RE2 + (SWIR1 - RE2) * ((842 - 665) / (1610 - 665)) * 10)', {
+    'NIR':   testSea.select('B8').multiply(0.0001),
+    'RE2':   testSea.select('B6').multiply(0.0001),
+    'SWIR1': testSea.select('B11').multiply(0.0001)
+  });
+
+Map.centerObject(aoi, 11);
+Map.addLayer(testImg.clip(aoi), {bands: ['B4', 'B3', 'B2'], min: 0, max: 2000}, '診斷：真色（L1C）', false);
+Map.addLayer(testFdi.clip(aoi), {min: -0.02, max: 0.08, palette: ['000080', 'ffffff', 'ff0000']}, '診斷：FDI', false);
+Map.addLayer(detectPlastic(testImg).select('plastic').selfMask().clip(aoi), {palette: ['ff00ff']}, '診斷：偵測結果', false);
+print('FDI 直方圖（海灣中心 3 km）', ui.Chart.image.histogram({
+  image: testFdi, region: aoi.centroid(1).buffer(3000), scale: 20, maxBuckets: 80
+}));
